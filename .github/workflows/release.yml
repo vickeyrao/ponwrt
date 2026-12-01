@@ -1,43 +1,36 @@
-name: Release PonWrt
-run-name: Release PonWrt ${{ inputs.tag }}
+name: Build PonWrt for HG5585F CT
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: Release tag
+      ponwrt_ref:
+        description: 'PonWrt branch, tag, or commit SHA'
         required: true
+        default: master
         type: string
-      prerelease:
-        description: Mark as prerelease
-        required: true
-        default: true
-        type: boolean
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ inputs.tag }}
-  cancel-in-progress: false
-
 jobs:
   build:
-    name: Build ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    environment: release
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - an7581
-          - an7583
+    defaults:
+      run:
+        shell: bash
+        working-directory: ponwrt
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Check out PonWrt
+        uses: actions/checkout@v6
+        with:
+          repository: pbs05/ponwrt
+          ref: ${{ inputs.ponwrt_ref }}
+          path: ponwrt
+          persist-credentials: false
 
-      - name: Free build space
+      - name: Free disk space on the hosted runner
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo apt-get clean
@@ -58,91 +51,41 @@ jobs:
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
             uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
 
-      - name: Cache downloads
-        uses: actions/cache@v4
-        with:
-          path: dl
-          key: ponwrt-dl-${{ matrix.target }}-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
-          restore-keys: |
-            ponwrt-dl-${{ matrix.target }}-
-
-      - name: Install feeds
+      - name: Install feeds and select HG5585F CT
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Load repository signing key
-        env:
-          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
-        run: |
-          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
-            umask 077
-            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
-            openssl ec -in private-key.pem -pubout -out public-key.pem
-          fi
+          sed -E \
+            -e '/^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_hg5585f-ct=y$/b' \
+            -e 's/^(CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.+)=y$/# \1 is not set/' \
+            configs/an7581.config > .config
 
-      - name: Configure ${{ matrix.target }}
-        run: |
-          ./scripts/kconfig.pl + \
-            "configs/${{ matrix.target }}.config" \
-            configs/release.config > .config
           make defconfig
+          grep -Fx 'CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_hg5585f-ct=y' .config
 
-      - name: Download sources
-        run: make download -j"$(nproc)"
-
-      - name: Build ${{ matrix.target }}
-        run: make -j"$(nproc)"
-
-      - name: Pack ${{ matrix.target }}
+      - name: Download and build
         run: |
-          mkdir release
-          tar --zstd -cf "release/ponwrt-${{ matrix.target }}.tar.zst" \
-            -C bin/targets/airoha "${{ matrix.target }}"
+          make download -j"$(nproc)"
+          make -j"$(nproc)"
 
-      - name: Upload ${{ matrix.target }}
+      - name: Collect the CT image and checksum
+        run: |
+          shopt -s nullglob
+          images=(bin/targets/airoha/an7581/*fiberhome_hg5585f-ct-squashfs-sysupgrade.itb)
+          if (( ${#images[@]} != 1 )) || [[ ! -s "${images[0]}" ]]; then
+            echo "::error::Expected exactly one non-empty HG5585F CT sysupgrade image"
+            exit 1
+          fi
+          mkdir -p artifact
+          cp -- "${images[0]}" artifact/
+          git rev-parse HEAD > artifact/source-commit.txt
+          (cd artifact && sha256sum -- *.itb > sha256sums)
+
+      - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: ponwrt-${{ matrix.target }}
-          path: release/*.tar.zst
+          name: ponwrt-hg5585f-ct
+          path: ponwrt/artifact/
           if-no-files-found: error
-          retention-days: 7
-
-  release:
-    name: Create release
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download firmware archives
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ponwrt-*
-          path: release
-          merge-multiple: true
-
-      - name: Create checksums
-        working-directory: release
-        run: sha256sum *.tar.zst > sha256sums
-
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          args=(
-            "$RELEASE_TAG"
-            release/*.tar.zst
-            release/sha256sums
-            --repo "$GITHUB_REPOSITORY"
-            --target "$GITHUB_SHA"
-            --title "PonWrt $RELEASE_TAG"
-            --generate-notes
-          )
-          if [ "$PRERELEASE" = true ]; then
-            args+=(--prerelease)
-          fi
-          gh release create "${args[@]}"
+          retention-days: 14
